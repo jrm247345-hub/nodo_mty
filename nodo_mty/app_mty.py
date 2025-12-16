@@ -2,6 +2,41 @@ from flask import Flask, request, jsonify
 import mysql.connector
 import requests
 
+app = Flask(__name__)
+
+# =========================
+# CONEXIÓN BD MTY
+# =========================
+db = mysql.connector.connect(
+    host="localhost",
+    user="root",
+    password="",
+    database="db_mty"
+)
+
+# =========================
+# FUNCIONES AUXILIARES
+# =========================
+def obtener_url_nodo(id_nodo):
+    """
+    Obtiene la URL del nodo desde la tabla directorio
+    """
+    cursor = db.cursor(dictionary=True)
+    cursor.execute("""
+        SELECT URL_API, Puerto_API
+        FROM directorio
+        WHERE ID_Nodo = %s
+    """, (id_nodo,))
+    nodo = cursor.fetchone()
+
+    if not nodo:
+        raise Exception(f"Nodo {id_nodo} no encontrado en directorio")
+
+    if nodo['URL_API'].startswith("https"):
+        return nodo['URL_API']
+
+    return f"{nodo['URL_API']}:{nodo['Puerto_API']}"
+
 
 def obtener_precio(cursor, id_producto):
     cursor.execute("""
@@ -15,19 +50,9 @@ def obtener_precio(cursor, id_producto):
     return prod['Precio']
 
 
-app = Flask(__name__)
-
-GDL_URL = "https://immersible-minta-noncompoundable.ngrok-free.dev"
-CDMX_URL = "https://woesome-coleen-nondidactically.ngrok-free.dev"
-
-db = mysql.connector.connect(
-    host="localhost",
-    user="root",
-    password="",
-    database="db_mty"
-)
-
-
+# =========================
+# VENTA GLOBAL
+# =========================
 @app.route('/venta_global', methods=['POST'])
 def venta_global():
     data = request.json
@@ -36,11 +61,9 @@ def venta_global():
     origen = data['Origen']
 
     cursor = db.cursor(dictionary=True)
-
     vendido = False
 
-    # ========= DESCONTAR SEGÚN ORIGEN =========
-
+    # ===== DESCONTAR SEGÚN ORIGEN =====
     if origen == "MTY":
         cursor.execute("""
             SELECT Stock_Disponible
@@ -61,6 +84,7 @@ def venta_global():
             return jsonify({"status": "SIN_STOCK_MTY"}), 400
 
     elif origen == "GDL":
+        GDL_URL = obtener_url_nodo("GDL")
         r = requests.post(
             f"{GDL_URL}/descontar",
             json={"ID_Producto": id_producto, "Cantidad": cantidad}
@@ -71,6 +95,7 @@ def venta_global():
             return jsonify({"status": "SIN_STOCK_GDL"}), 400
 
     elif origen == "CDMX":
+        CDMX_URL = obtener_url_nodo("CDMX")
         r = requests.post(
             f"{CDMX_URL}/descontar",
             json={"ID_Producto": id_producto, "Cantidad": cantidad}
@@ -83,13 +108,13 @@ def venta_global():
     else:
         return jsonify({"status": "ORIGEN_INVALIDO"}), 400
 
-    # ========= REGISTRAR SIEMPRE EN GDL =========
-
+    # ===== REGISTRAR VENTA EN GDL =====
     if vendido:
         try:
             precio = obtener_precio(cursor, id_producto)
             total = precio * cantidad
 
+            GDL_URL = obtener_url_nodo("GDL")
             r = requests.post(
                 f"{GDL_URL}/registrar_venta",
                 json={
@@ -110,11 +135,13 @@ def venta_global():
         return jsonify({"status": f"VENDIDO_{origen}"})
 
 
+# =========================
+# CONSULTA GLOBAL
+# =========================
 @app.route('/consulta_global', methods=['POST'])
 def consulta_global():
     data = request.json
     id_producto = data['ID_Producto']
-
     resultado = {}
 
     # MTY
@@ -129,22 +156,16 @@ def consulta_global():
 
     # GDL
     try:
-        r = requests.post(
-            f"{GDL_URL}/consulta_stock",
-            json=data,
-            timeout=3
-        )
+        GDL_URL = obtener_url_nodo("GDL")
+        r = requests.post(f"{GDL_URL}/consulta_stock", json=data, timeout=3)
         resultado.update(r.json())
     except:
         resultado['GDL'] = "NO DISPONIBLE"
 
     # CDMX
     try:
-        r = requests.post(
-            f"{CDMX_URL}/consulta_stock",
-            json=data,
-            timeout=3
-        )
+        CDMX_URL = obtener_url_nodo("CDMX")
+        r = requests.post(f"{CDMX_URL}/consulta_stock", json=data, timeout=3)
         resultado.update(r.json())
     except:
         resultado['CDMX'] = "NO DISPONIBLE"
@@ -152,18 +173,17 @@ def consulta_global():
     return jsonify(resultado)
 
 
+# =========================
+# LOGIN
+# =========================
 @app.route('/login', methods=['POST'])
 def login():
     data = request.json
-    usuario = data['usuario']
-    password = data['password']
-
     cursor = db.cursor(dictionary=True)
     cursor.execute("""
         SELECT * FROM usuarios
         WHERE ID_Usuario=%s AND Contraseña=%s
-    """, (usuario, password))
-
+    """, (data['usuario'], data['password']))
     user = cursor.fetchone()
 
     if user:
@@ -175,6 +195,10 @@ def login():
 
     return jsonify({"error": "Credenciales inválidas"}), 401
 
+
+# =========================
+# PRODUCTOS
+# =========================
 @app.route('/producto/<id_producto>', methods=['GET'])
 def obtener_producto(id_producto):
     cursor = db.cursor(dictionary=True)
@@ -190,35 +214,11 @@ def obtener_producto(id_producto):
 
     return jsonify({"error": "Producto no encontrado"}), 404
 
-@app.route('/producto/editar', methods=['POST'])
-def editar_producto():
-    data = request.json
-
-    cursor = db.cursor()
-
-    cursor.execute("""
-        UPDATE producto
-        SET Nombre=%s,
-            Categoria=%s,
-            Marca=%s,
-            Precio=%s
-        WHERE ID_Producto=%s
-    """, (
-        data['Nombre'],
-        data['Categoria'],
-        data['Marca'],
-        data['Precio'],
-        data['ID_Producto']
-    ))
-
-    db.commit()
-
-    return jsonify({"status": "PRODUCTO_ACTUALIZADO"})
 
 @app.route('/editar_producto_distribuido', methods=['POST'])
 def editar_producto_distribuido():
     data = request.json
-    nodo = data['Nodo']  # MTY, GDL, CDMX
+    nodo = data['Nodo']
 
     if nodo == "MTY":
         cursor = db.cursor()
@@ -239,19 +239,16 @@ def editar_producto_distribuido():
         db.commit()
         return jsonify({"status": "PRODUCTO_ACTUALIZADO_MTY"})
 
-    if nodo == "GDL":
-        r = requests.post(f"{GDL_URL}/editar_producto", json=data)
-        return jsonify(r.json())
-
-    if nodo == "CDMX":
-        r = requests.post(f"{CDMX_URL}/editar_producto", json=data)
+    if nodo in ["GDL", "CDMX"]:
+        URL = obtener_url_nodo(nodo)
+        r = requests.post(f"{URL}/editar_producto", json=data)
         return jsonify(r.json())
 
     return jsonify({"error": "Nodo inválido"}), 400
 
 
-
-
-
+# =========================
+# MAIN
+# =========================
 if __name__ == '__main__':
-    app.run(port=5003)
+    app.run(port=5003, debug=True)
